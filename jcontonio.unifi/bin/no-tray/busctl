@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# UniFi Endpoint checks for a system tray by running busctl against
+# org.kde.StatusNotifierWatcher. With a tray it turns its main window into a
+# popup that hides whenever it loses focus. Failing that one query makes it run
+# as a normal window without a tray icon. Every other call goes to the real
+# busctl.
+for arg in "$@"; do
+  if [ "$arg" = "org.kde.StatusNotifierWatcher" ]; then
+    echo "No tray for UniFi Endpoint" >&2
+    exit 1
+  fi
+done
+exec /usr/bin/busctl "$@"

@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "jcontonio.unifi",
+  "name": "UniFi",
+  "version": "1.0.0",
+  "author": "jcontonio",
+  "license": "MIT",
+  "description": "UniFi VPN toggle and UNAS drive mounts in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "UniFi",
+    "description": "Turn the UniFi VPN on or off and mount, open, or unmount UNAS drives.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

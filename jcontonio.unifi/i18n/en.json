@@ -1,0 +1,21 @@
+{
+  "title": "UniFi",
+  "tooltip": "UniFi VPN: %1 · %2 of %3 drives mounted",
+  "vpn.up": "VPN connected",
+  "vpn.down": "VPN off",
+  "vpn.connecting": "Connecting…",
+  "vpn.disconnecting": "Disconnecting…",
+  "vpn.app": "VPN connected in UniFi Endpoint",
+  "vpn.missing": "VPN not set up. Run: omarchy-unifi setup-vpn",
+  "drives": "UNAS drives",
+  "drives.mountAll": "Mount all",
+  "drives.folio": "Add drives to Folio",
+  "drives.empty": "No drives yet. Mount them once from UniFi Endpoint and they'll show up here.",
+  "drive.mounted": "Mounted · click to open",
+  "drive.unmounted": "Not mounted · click to mount",
+  "drive.working": "Working…",
+  "drive.mount": "Mount",
+  "drive.unmount": "Unmount",
+  "openApp": "Open UniFi Endpoint",
+  "error.generic": "That didn't work. Check the journal for details."
+}

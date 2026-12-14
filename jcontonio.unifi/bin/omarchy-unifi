@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# Backend for the jcontonio.unifi bar widget.
+#
+# The VPN is a NetworkManager WireGuard connection imported once from the
+# config UniFi Endpoint generates (see `setup-vpn`). The UNAS drives are the
+# SMB shares UniFi Endpoint mounts through gvfs; this script remembers them so
+# they can be mounted again without opening the app.
+
+set -uo pipefail
+
+CONNECTION="${OMARCHY_UNIFI_CONNECTION:-unifi}"
+APP_TUNNEL="ui-vpn"
+APP_CONFIG="/run/UniFi-Endpoint/wg/ui-vpn.conf"
+# UniFi Drive shares are mounted with this SMB domain.
+SHARE_DOMAIN="unifidriveinternal"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-unifi"
+SHARES_FILE="$STATE_DIR/shares"
+
+usage() {
+  cat <<EOF
+Usage: omarchy-unifi <command>
+
+  status              Print VPN and drive state as JSON
+  vpn up|down         Connect or disconnect the VPN
+  mount <uri>         Mount a remembered share
+  unmount <uri>       Unmount a share
+  open <uri>          Open a mounted share in the file manager
+  mount-all           Mount every remembered share that isn't mounted
+  folio               Add every remembered share to Folio's sidebar bookmarks
+  app [link]          Open UniFi Endpoint as a normal window (no tray icon)
+  setup-vpn           Import UniFi Endpoint's WireGuard config into NetworkManager (uses sudo)
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+json_string() {
+  local s=${1//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\n'/ }
+  s=${s//$'\t'/ }
+  printf '"%s"' "$s"
+}
+
+app_tunnel_up() {
+  ip link show "$APP_TUNNEL" >/dev/null 2>&1
+}
+
+vpn_state() {
+  if ! nmcli -t -f NAME connection show 2>/dev/null | grep -qxF "$CONNECTION"; then
+    if app_tunnel_up; then echo app; else echo missing; fi
+    return
+  fi
+
+  case "$(nmcli -g GENERAL.STATE connection show "$CONNECTION" 2>/dev/null)" in
+    activated) echo up ;;
+    activating) echo connecting ;;
+    deactivating) echo disconnecting ;;
+    *) if app_tunnel_up; then echo app; else echo down; fi ;;
+  esac
+}
+
+# Current UNAS mounts, one URI per line.
+mounted_shares() {
+  gio mount -l 2>/dev/null |
+    sed -n 's/^Mount([0-9]*): .* -> \(smb:\/\/.*\)$/\1/p' |
+    grep -F "smb://$SHARE_DOMAIN;" || true
+}
+
+remember_shares() {
+  local current="$1"
+  [ -n "$current" ] || return 0
+  mkdir -p "$STATE_DIR"
+  touch "$SHARES_FILE"
+  local uri
+  while IFS= read -r uri; do
+    grep -qxF "$uri" "$SHARES_FILE" || printf '%s\n' "$uri" >>"$SHARES_FILE"
+  done <<<"$current"
+}
+
+share_name() {
+  local path=${1%/}
+  printf '%s' "${path##*/}"
+}
+
+require_known_share() {
+  local uri="$1"
+  [ -n "$uri" ] || die "No share given"
+  [ -f "$SHARES_FILE" ] && grep -qxF "$uri" "$SHARES_FILE" || die "Unknown share: $uri"
+}
+
+cmd_status() {
+  local current uri first=1 mounted
+  current=$(mounted_shares)
+  remember_shares "$current"
+
+  printf '{"vpn":%s,"connection":%s,"shares":[' "$(json_string "$(vpn_state)")" "$(json_string "$CONNECTION")"
+  if [ -f "$SHARES_FILE" ]; then
+    while IFS= read -r uri; do
+      [ -n "$uri" ] || continue
+      if grep -qxF "$uri" <<<"$current"; then mounted=true; else mounted=false; fi
+      [ $first -eq 1 ] || printf ','
+      first=0
+      printf '{"name":%s,"uri":%s,"mounted":%s}' "$(json_string "$(share_name "$uri")")" "$(json_string "$uri")" "$mounted"
+    done < <(sort -t/ -k4 "$SHARES_FILE")
+  fi
+  printf ']}\n'
+}
+
+cmd_vpn() {
+  case "${1:-}" in
+    up)
+      case "$(vpn_state)" in
+        missing) die "No '$CONNECTION' VPN connection. Run: omarchy-unifi setup-vpn" ;;
+        app) die "The VPN is connected in UniFi Endpoint. Turn it off there first." ;;
+      esac
+      nmcli connection up "$CONNECTION" >/dev/null
+      ;;
+    down)
+      nmcli connection down "$CONNECTION" >/dev/null
+      ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+cmd_mount() {
+  local uri="${1:-}"
+  require_known_share "$uri"
+  # No terminal to answer a password prompt: fail instead of waiting.
+  gio mount "$uri" </dev/null >/dev/null 2>&1 ||
+    die "Couldn't mount $(share_name "$uri"). Open UniFi Endpoint to sign in to the drive again."
+}
+
+cmd_unmount() {
+  local uri="${1:-}"
+  require_known_share "$uri"
+  gio mount -u "$uri" >/dev/null
+}
+
+cmd_open() {
+  local uri="${1:-}" path
+  require_known_share "$uri"
+  path=$(gio info "$uri" 2>/dev/null | sed -n 's/^local path: //p')
+  [ -n "$path" ] || die "$(share_name "$uri") isn't mounted"
+  exec uwsm-app -- gio open "$path"
+}
+
+cmd_mount_all() {
+  local current uri failed=0
+  [ -f "$SHARES_FILE" ] || die "No drives remembered yet. Mount them once from UniFi Endpoint."
+  current=$(mounted_shares)
+  while IFS= read -r uri; do
+    [ -n "$uri" ] || continue
+    grep -qxF "$uri" <<<"$current" && continue
+    gio mount "$uri" </dev/null >/dev/null 2>&1 || failed=1
+  done <"$SHARES_FILE"
+  [ $failed -eq 0 ] || die "Some drives didn't mount. Open UniFi Endpoint to sign in to the drive again."
+}
+
+# gvfs's FUSE folder for a share, which exists while it is mounted:
+# smb://DOMAIN;USER@SERVER/SHARE/ -> /run/user/UID/gvfs/smb-share:domain=...,server=...,share=...,user=...
+share_local_path() {
+  local rest=${1#smb://} auth host share
+  auth=${rest%%@*}
+  rest=${rest#*@}
+  host=${rest%%/*}
+  share=$(share_name "$rest")
+  printf '%s/gvfs/smb-share:domain=%s,server=%s,share=%s,user=%s' \
+    "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" "${auth%%;*}" "$host" "$share" "${auth#*;}"
+}
+
+cmd_folio() {
+  local bookmarks="${XDG_CONFIG_HOME:-$HOME/.config}/folio/bookmarks.json" uri
+  [ -s "$SHARES_FILE" ] || die "No drives remembered yet. Mount them once from UniFi Endpoint."
+  mkdir -p "${bookmarks%/*}"
+  while IFS= read -r uri; do
+    [ -n "$uri" ] || continue
+    printf '%s\t%s\n' "$(share_name "$uri")" "file://$(share_local_path "$uri")"
+  done <"$SHARES_FILE" | python3 -I -c '
+import json, os, sys
+path = sys.argv[1]
+try:
+    with open(path) as f:
+        marks = json.load(f)
+except FileNotFoundError:
+    marks = []
+known = {m.get("uri") for m in marks}
+added = 0
+for line in sys.stdin:
+    label, uri = line.rstrip("\n").split("\t", 1)
+    if uri not in known:
+        marks.append({"label": label, "uri": uri})
+        added += 1
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(marks, f, indent=4)
+    f.write("\n")
+os.replace(tmp, path)
+print(f"Added {added} drive(s) to Folio")
+' "$bookmarks"
+}
+
+# Starts UniFi Endpoint as a normal window with no tray icon (see
+# no-tray/busctl). Extra arguments, such as a sign-in link, go to the app.
+cmd_app() {
+  local here
+  here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+  # Omarchy draws XWayland apps at 1x, so scale the app to the largest
+  # monitor scale unless AVALONIA_GLOBAL_SCALE_FACTOR is already set.
+  local scale="${AVALONIA_GLOBAL_SCALE_FACTOR:-}"
+  [ -n "$scale" ] || scale=$(hyprctl monitors 2>/dev/null | awk '$1 == "scale:" && $2 > max { max = $2 } END { print max ? max : 1 }')
+  exec uwsm-app -- env PATH="$here/no-tray:$PATH" AVALONIA_GLOBAL_SCALE_FACTOR="$scale" \
+    /usr/lib/UniFi-Endpoint/UIDSTD.Avalonia "$@"
+}
+
+cmd_setup_vpn() {
+  [ -t 0 ] || die "Run setup-vpn in a terminal: it asks for your sudo password."
+  if nmcli -t -f NAME connection show | grep -qxF "$CONNECTION"; then
+    die "A connection named '$CONNECTION' already exists. Delete it first: nmcli connection delete $CONNECTION"
+  fi
+
+  echo "Connect the VPN in UniFi Endpoint now if it isn't, then press Enter."
+  read -r _
+
+  # The config holds the private key, so it is copied and edited as root and
+  # never printed. wg-quick routes the full tunnel as 0.0.0.0/1 + 128.0.0.0/1;
+  # NetworkManager needs 0.0.0.0/0 to add its policy routes, which keep the
+  # tunnel's own traffic to the endpoint out of the tunnel.
+  sudo bash -s -- "$APP_CONFIG" "$CONNECTION" <<'ROOT' || die "Import failed"
+set -euo pipefail
+src="$1" name="$2"
+[ -f "$src" ] || { echo "No config at $src. Is the VPN connected in UniFi Endpoint?" >&2; exit 1; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+install -m 600 "$src" "$tmp/$name.conf"
+sed -i -E \
+  -e 's#0\.0\.0\.0/1, *128\.0\.0\.0/1#0.0.0.0/0#' \
+  -e 's#::/1, *8000::/1#::/0#' \
+  "$tmp/$name.conf"
+nmcli connection import type wireguard file "$tmp/$name.conf" >/dev/null
+nmcli connection down "$name" >/dev/null 2>&1 || true
+nmcli connection modify "$name" connection.autoconnect no
+ROOT
+
+  echo "Imported the '$CONNECTION' VPN connection."
+  echo "Turn the VPN off in UniFi Endpoint, then use the bar widget to connect."
+}
+
+case "${1:-}" in
+  status) cmd_status ;;
+  vpn) shift; cmd_vpn "$@" ;;
+  mount) shift; cmd_mount "$@" ;;
+  unmount) shift; cmd_unmount "$@" ;;
+  open) shift; cmd_open "$@" ;;
+  mount-all) cmd_mount_all ;;
+  folio) cmd_folio ;;
+  app) shift; cmd_app "$@" ;;
+  setup-vpn) cmd_setup_vpn ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
